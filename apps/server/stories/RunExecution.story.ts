@@ -135,6 +135,49 @@ describe("Spec: Run Execution", () => {
     },
   );
 
+  it.effect("stores a nested child's reply once when several runs have the child", () => {
+    const parent = Thread.ref("shared-nested-parent");
+    const child = Thread.ref("shared-nested-child");
+    const nested = Thread.ref("shared-nested");
+    const reviews = (prompt: string) => [
+      ...Story.turnStarts(parent, prompt),
+      Story.emit(Provider.nativeChild(parent, { child, status: "running" })),
+      Story.emit(
+        Provider.noWait(Provider.nativeGrandchild(parent, { parent: child, child: nested })),
+      ),
+      Story.emit(
+        Provider.noWait(
+          Provider.nativeChildTurn(parent, { child: nested, ordinal: 1, status: "running" }),
+        ),
+      ),
+      Story.emit(Provider.turnCompleted(parent)),
+    ];
+    return story(
+      Story.when(Thread.create(parent)),
+      Story.when(Thread.send(parent, "coordinate the reviews")),
+      reviews("coordinate the reviews"),
+      Story.when(Thread.send(parent, "add a second reviewer")),
+      reviews("add a second reviewer"),
+      Story.when(Thread.send(parent, "add a third reviewer")),
+      reviews("add a third reviewer"),
+      Story.emit(
+        Provider.assistantSnapshot(parent, {
+          id: "shared-nested-reply",
+          child: nested,
+          text: "REVIEW_DONE",
+          streaming: false,
+        }),
+      ),
+      Story.events(nested, (events) => {
+        const stored = events.filter(
+          (event) =>
+            event.type === "turn-item.updated" && event.payload.id === "item:shared-nested-reply",
+        );
+        assert.lengthOf(stored, 1);
+      }),
+    );
+  });
+
   const outcomes: ReadonlyArray<"completed" | "failed"> = ["completed", "failed"];
   it.effect.each(outcomes)(
     "persists a background roster clear that arrives after a %s turn and releases browser focus",

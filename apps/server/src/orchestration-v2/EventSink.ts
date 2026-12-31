@@ -130,6 +130,8 @@ export interface EventSinkV2Shape {
 
   readonly write: (input: {
     readonly skipUnchangedNode?: boolean;
+    /** Return no events if the only event repeats the stored record at commit time. */
+    readonly skipStoredUpdate?: boolean;
     /** Every event was just decoded with the domain schema, so the store may skip encoding it again. */
     readonly decoded?: boolean;
     /** Return no events if another thread owns this native session at commit time. */
@@ -901,6 +903,7 @@ const layerBase: Layer.Layer<
       readonly effects?: ReadonlyArray<EffectOutbox.PendingOrchestrationEffectV2>;
       readonly moveTurnItemToEnd?: OrchestrationV2TurnItem["id"];
       readonly keepStoredContextUsage?: boolean;
+      readonly skipStoredUpdate?: boolean;
       /** The events already went through normalizeEvents. */
       readonly normalized?: boolean;
     }) {
@@ -939,6 +942,23 @@ const layerBase: Layer.Layer<
       });
       if (prepared === undefined) return undefined;
       const statements: Array<Statement.Statement<unknown>> = [];
+      const repeated =
+        input.skipStoredUpdate && events.length === 1 && input.moveTurnItemToEnd === undefined
+          ? ProjectionStore.storedUpdate(
+              sql,
+              events[0]!,
+              prepared.inserts[0]!.payloadJson,
+              positions[0]?.ordinal,
+            )
+          : undefined;
+      // In a provider batch, preparing a projection already marks its thread as changed.
+      if (
+        repeated &&
+        Option.isSome(yield* Effect.serviceOption(sql.transactionService)) &&
+        (yield* repeated).length > 0
+      ) {
+        return { statements, repeated, stored: () => [] };
+      }
       const insertIndexes: Array<number> = [];
       for (const [i, insert] of prepared.inserts.entries()) {
         const position = positions[i];
@@ -956,6 +976,8 @@ const layerBase: Layer.Layer<
       statements.push(...(yield* effectOutbox.prepareEnqueue(input.effects ?? [])));
       return {
         statements,
+        /** Finds a row if the write is to be left out because its record is already stored. */
+        repeated,
         stored: (results: ReadonlyArray<ReadonlyArray<unknown>>) => {
           const stored = prepared.stored(insertIndexes.map((index) => results[index]!));
           if (providerBatch !== undefined) {
@@ -997,6 +1019,11 @@ const layerBase: Layer.Layer<
       }>;
       readonly projections: ReadonlyArray<Statement.Statement<unknown>>;
       readonly payloadLength: number;
+      /** Set when the write is left out if its record is already stored in this state. */
+      readonly stored?: {
+        readonly row: Statement.Statement<unknown>;
+        readonly payloadJson: string;
+      };
     }
     type ProgressResult = OrchestrationV2StoredEvent | undefined | SqlError.SqlError;
     interface ProgressGroup {
@@ -1012,20 +1039,48 @@ const layerBase: Layer.Layer<
             Effect.gen(function* () {
               if (waiting === group) waiting = undefined;
               const highWater = yield* ProjectionStore.finishProgress(sql);
-              const execute = (writes: ProgressWrite[]) => {
+              // This group holds the writer, so no other write can change a record in between.
+              const findRepeated = Effect.fnUntraced(function* (writes: ProgressWrite[]) {
+                const checked = writes.filter((write) => write.stored !== undefined);
+                const repeated = new Set<ProgressWrite>();
+                if (checked.length === 0) return repeated;
+                const found = yield* batch(checked.map((write) => write.stored!.row));
+                checked.forEach((write, i) => {
+                  if (found[i]!.length > 0) repeated.add(write);
+                });
+                const latest = new Map<unknown, string | undefined>();
+                for (const write of writes) {
+                  const { payload, type } = write.event;
+                  const key = `${type}:${"id" in payload ? payload.id : ""}`;
+                  if (latest.has(key)) {
+                    if (write.stored && latest.get(key) === write.stored.payloadJson)
+                      repeated.add(write);
+                    else repeated.delete(write);
+                  }
+                  if (!repeated.has(write)) latest.set(key, write.stored?.payloadJson);
+                }
+                return repeated;
+              });
+              const execute = Effect.fnUntraced(function* (writes: ProgressWrite[]) {
+                const repeated = yield* findRepeated(writes);
+                if (repeated.size === writes.length) return writes.map(() => undefined);
                 const statements: Statement.Statement<unknown>[] = [];
                 const rows: number[] = [];
                 for (const write of writes) {
+                  if (repeated.has(write)) {
+                    rows.push(-1);
+                    continue;
+                  }
                   statements.push(...write.prefix);
                   rows.push(statements.length);
                   statements.push(write.insert);
                   statements.push(...write.projections);
                 }
                 statements.push(highWater);
-                return batch(statements).pipe(
+                return yield* batch(statements).pipe(
                   Effect.map((results) =>
                     writes.map(({ event }, i) => {
-                      const row = results[rows[i]!]![0] as
+                      const row = results[rows[i]!]?.[0] as
                         | { sequence: number; ordinal?: number }
                         | undefined;
                       if (!row) return undefined;
@@ -1037,7 +1092,7 @@ const layerBase: Layer.Layer<
                     }),
                   ),
                 );
-              };
+              });
               yield* takeLane;
               // Only a definite constraint rollback is safe to retry. Keep the writer
               // until every member settles so a newer snapshot cannot overtake it.
@@ -1090,7 +1145,11 @@ const layerBase: Layer.Layer<
       input: Parameters<EventSinkV2Shape["writeWithEffects"]>[0] &
         Pick<
           Parameters<EventSinkV2Shape["write"]>[0],
-          "moveTurnItemToEnd" | "skipUnchangedNode" | "decoded" | "replaceProviderSessionSequences"
+          | "moveTurnItemToEnd"
+          | "skipUnchangedNode"
+          | "skipStoredUpdate"
+          | "decoded"
+          | "replaceProviderSessionSequences"
         >,
     ) {
       yield* Effect.annotateCurrentSpan({
@@ -1145,8 +1204,12 @@ const layerBase: Layer.Layer<
             insert.payloadJson,
             position?.ordinal,
           );
+          const storedRow = input.skipStoredUpdate
+            ? ProjectionStore.storedUpdate(sql, event, insert.payloadJson, position?.ordinal)
+            : undefined;
           return yield* coordinator.barrier(
             writeProgress({
+              ...(storedRow && { stored: { row: storedRow, payloadJson: insert.payloadJson } }),
               event,
               prefix: position?.writes ?? [],
               insert: insert.statement,
@@ -1172,7 +1235,11 @@ const layerBase: Layer.Layer<
         if (prepared !== undefined) {
           return yield* coordinator.barrier(
             commitAtomicAndPublish(
-              (batch) => batch(prepared.statements).pipe(Effect.map(prepared.stored)),
+              Effect.fnUntraced(function* (batch) {
+                if (prepared.repeated && (yield* batch([prepared.repeated]))[0]!.length > 0)
+                  return [];
+                return prepared.stored(yield* batch(prepared.statements));
+              }),
               (stored) => publishWrite(input.effects, stored, outcomes!),
             ),
             projectedThreadIds(input.events),
@@ -1224,6 +1291,7 @@ const layerBase: Layer.Layer<
               ? yield* prepareWrite({ ...input, events: guardedEvents })
               : undefined;
           if (prepared !== undefined) {
+            if (prepared.statements.length === 0) return { committed: [], outcomes: [] };
             const committed = prepared.stored(yield* sql.batch(prepared.statements));
             return { committed, outcomes: yield* runOutcomes.prepare(committed) };
           }
@@ -1232,6 +1300,11 @@ const layerBase: Layer.Layer<
             input.moveTurnItemToEnd,
             input.keepStoredContextUsage,
           );
+          if (input.skipStoredUpdate && prepareInsert && normalized.length === 1) {
+            const { payloadJson } = yield* prepareInsert(normalized[0]!);
+            const row = ProjectionStore.storedUpdate(sql, normalized[0]!, payloadJson);
+            if (row && (yield* row).length > 0) return { committed: [], outcomes: [] };
+          }
           const committed = yield* eventStore.append({
             ...(input.commandId === undefined ? {} : { commandId: input.commandId }),
             events: normalized,

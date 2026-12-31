@@ -785,6 +785,125 @@ describe("EventSinkV2 batching and isolation", () => {
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
+  it.effect("stores a repeated update once, and every state that differs from the stored one", () =>
+    Effect.gen(function* () {
+      const sink = yield* EventSink.EventSinkV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const sql = yield* SqlClient.SqlClient;
+      const now = yield* DateTime.now;
+      const thread = makeThread(ThreadId.make("thread:repeat"), now);
+      yield* sink.write({ events: [threadCreatedEvent("created:repeat", thread)] });
+      let writes = 0;
+      const store = (event: OrchestrationV2DomainEvent, skipStoredUpdate = true) =>
+        sink
+          .write({
+            events: [{ ...event, id: EventId.make(`repeat:${++writes}`) }],
+            skipStoredUpdate,
+          })
+          .pipe(Effect.map((stored) => stored.length));
+
+      const itemId = TurnItemId.make("item:repeat");
+      const older = turnItemUpdatedEvent("older", makeDynamicToolItem(thread.id, itemId, now));
+      const newer = {
+        ...older,
+        payload: { ...older.payload, updatedAt: DateTime.add(now, { seconds: 1 }) },
+      };
+      const text = MessageId.make("message:repeat");
+      const message = messageUpdatedEvent("message", makeMessage(thread.id, text, now));
+      const thought = makeTurnItem(thread.id, TurnItemId.make("item:thought"), now, {
+        type: "reasoning",
+        text: "Thinking",
+        streaming: false,
+      });
+      const reasoning = turnItemUpdatedEvent("reasoning", thought);
+      const providerThread = {
+        ...providerThreadUpdatedEvent(
+          "provider-thread",
+          makeProviderThread(thread.id, ProviderThreadId.make("provider-thread:repeat"), now),
+        ),
+        runId: RunId.make("run:repeat"),
+      };
+      for (const event of [older, message, reasoning, providerThread]) {
+        // Runs store the same update at the same time.
+        const stored = yield* Effect.all(
+          Array.from({ length: 8 }, () => store(event)),
+          { concurrency: "unbounded" },
+        );
+        assert.equal(
+          stored.reduce((sum, count) => sum + count, 0),
+          1,
+        );
+      }
+      const revised = { ...reasoning, payload: { ...thought, text: "Thinking again" } };
+      assert.equal(yield* store(revised), 1);
+      assert.equal(yield* store(revised), 0);
+      const late = { ...revised, occurredAt: DateTime.add(now, { minutes: 1 }) };
+      assert.equal(yield* sink.withProviderBatch(store(late)), 0);
+      assert.deepEqual((yield* projections.getThread(thread.id)).updatedAt, now);
+      const failed = makeTurnItem(thread.id, TurnItemId.make("item:failed"), now, {
+        type: "error",
+        failure: {
+          class: "usage_limit",
+          message: "Plan limit reached.",
+          resetAt: null,
+          code: "usageLimitExceeded",
+          retryable: null,
+        },
+      });
+      assert.equal(yield* store(turnItemUpdatedEvent("failed", failed)), 1);
+      assert.equal(yield* store(turnItemUpdatedEvent("failed", failed)), 1);
+      const moved = yield* sink.write({
+        events: [{ ...revised, id: EventId.make("repeat:moved") }],
+        skipStoredUpdate: true,
+        moveTurnItemToEnd: thought.id,
+      });
+      assert.lengthOf(moved, 1);
+      assert.equal(yield* store(newer), 1);
+      assert.equal(yield* store(newer), 0);
+      // A run that lags stores the older state again, as without the check.
+      assert.equal(yield* store(older), 1);
+      assert.equal(yield* store(newer), 1);
+      // The server wrote the record in between.
+      const ended = { ...newer, payload: { ...newer.payload, status: "interrupted" as const } };
+      assert.equal(yield* store(ended, false), 1);
+      assert.equal(yield* store(newer), 1);
+
+      // Writes that wait for the writer share a group. A reused event ID makes it retry each alone.
+      for (const rejects of [false, true]) {
+        const acquired = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        const lock = yield* sql
+          .withTransaction(
+            Deferred.succeed(acquired, undefined).pipe(Effect.andThen(Deferred.await(release))),
+          )
+          .pipe(Effect.forkScoped({ startImmediately: true }));
+        yield* Deferred.await(acquired);
+        const reused = makeDynamicToolItem(thread.id, TurnItemId.make("item:reused"), now);
+        const clash = sink.write({ events: [turnItemUpdatedEvent("repeat:1", reused)] });
+        const writers = yield* Effect.forEach(
+          [
+            store(older),
+            store(older),
+            ...(rejects ? [Effect.as(clash, 1)] : []),
+            store(newer),
+            store(newer),
+            store(ended, false),
+            store(newer),
+          ],
+          (write) => write.pipe(Effect.option, Effect.forkScoped({ startImmediately: true })),
+        );
+        yield* TestClock.adjust(0);
+        yield* Deferred.succeed(release, undefined);
+        yield* Fiber.join(lock);
+        const stored = yield* Effect.forEach(writers, Fiber.join);
+        assert.deepEqual(
+          stored.map(Option.getOrNull),
+          rejects ? [1, 0, null, 1, 0, 1, 1] : [1, 0, 1, 0, 1, 1],
+        );
+      }
+    }).pipe(Effect.provide(Layer.fresh(layerTest))),
+  );
+
   it.effect("commits other threads' writes ahead of a thread's queued provider snapshots", () =>
     Effect.gen(function* () {
       const sink = yield* EventSink.EventSinkV2;

@@ -1525,6 +1525,34 @@ const recordProjectedSequence = Effect.fnUntraced(function* (
 // All inserts in a progress group can be no-ops when tools repeat the same state.
 export const finishProgress = (sql: SqlClient.SqlClient) => recordProjectedSequence(sql);
 
+// Not subagents or errors: every run that delivers one does more work after storing it.
+const updatedRecordRows: Partial<
+  Record<OrchestrationV2DomainEvent["type"], readonly [table: string, id: string]>
+> = {
+  "node.updated": ["nodes", "node_id"],
+  "message.updated": ["messages", "message_id"],
+  "turn-item.updated": ["turn_items", "turn_item_id"],
+  "provider-turn.updated": ["provider_turns", "provider_turn_id"],
+  "provider-thread.updated": ["provider_threads", "provider_thread_id"],
+};
+
+/** Finds a row if the record this event updates is stored exactly as the event has it. */
+export const storedUpdate = (
+  sql: SqlClient.SqlClient,
+  event: OrchestrationV2DomainEvent,
+  payloadJson: string,
+  ordinal?: Statement.Fragment,
+) => {
+  const row = updatedRecordRows[event.type];
+  if (row === undefined || !("id" in event.payload)) return undefined;
+  if (event.type === "turn-item.updated" && event.payload.type === "error") return undefined;
+  return sql`
+    SELECT 1 FROM ${sql(`orchestration_v2_projection_${row[0]}`)}
+    WHERE ${sql(row[1])} = ${event.payload.id}
+      AND payload_json = ${ordinal ? sql`json_set(${payloadJson}, '$.ordinal', ${ordinal})` : payloadJson}
+  `;
+};
+
 // The enclosing provider transaction owns the span and publishes only after these writes commit.
 export const finishProviderBatch = Effect.fnUntraced(function* (
   sql: SqlClient.SqlClient,

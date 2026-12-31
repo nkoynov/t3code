@@ -1092,7 +1092,10 @@ export const layer: Layer.Layer<
               const update = events[0];
               return yield* eventSink
                 .write({
-                  ...(compareAtCommit && { skipUnchangedNode: true }),
+                  ...(compareAtCommit
+                    ? { skipUnchangedNode: true }
+                    : // Every open run that has a child thread stores the child's updates.
+                      update?.threadId !== input.threadId && { skipStoredUpdate: true }),
                   ...(input.keepLaterEnd === true && {
                     onlyIf: endedAfterSnapshot(input).pipe(
                       Effect.map((ended) => !ended),
